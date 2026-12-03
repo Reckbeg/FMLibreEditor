@@ -209,6 +209,7 @@ const errors: ErrorTexts = {
     "macOS tidak mengizinkan FMLibreEditor masuk ke game: game dijalankan tanpa jembatan FMLibreEditor. Pasang " +
     "jembatannya, lalu jalankan lagi game dari Steam.",
   "memory.bridge": (p) => `Jembatan FMLibreEditor di dalam game tidak memberikan memorinya (${p.reason}).`,
+  "bridge.notNeeded": () => "Hanya macOS yang membutuhkan jembatan.",
   "scout.noClub": () => "Kamu tidak mengelola klub di save ini, jadi tidak ada yang perlu dipantau.",
   "scout.noTactic": (p) => `Taktik ${p.club} tidak bisa dibaca dari game.`,
   "scout.notPlaced": () => "Pemain tidak ada di posisi mana pun dalam taktik.",

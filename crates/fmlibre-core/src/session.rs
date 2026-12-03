@@ -162,6 +162,46 @@ pub struct Session {
 }
 
 impl Session {
+    /// Minimal session backed by `process` and `layout`, for unit tests that exercise methods without attaching to a
+    /// live game.
+    #[cfg(test)]
+    pub(crate) fn for_test(process: Process, layout: Layout) -> Self {
+        #[cfg(windows)]
+        let fingerprint = PluginFingerprint::Pe { size_of_image: 0, link_timestamp: 0 };
+        #[cfg(target_os = "macos")]
+        let fingerprint = PluginFingerprint::MachO { uuid: [0; 16] };
+        let pid = process.pid();
+        let edition = Some(layout.edition);
+        Self {
+            process,
+            game: GameInfo {
+                pid,
+                exe_path: std::path::PathBuf::new(),
+                storefront: crate::game::Storefront::Unknown,
+                edition,
+                package_full_name: None,
+                package_version: None,
+                steam_build: None,
+            },
+            plugin: Module { name: String::new(), base: 0, size: 0, path: std::path::PathBuf::new() },
+            fingerprint,
+            profile: None,
+            layout,
+            arrays: EntityArrays::default(),
+            finance_class: OnceLock::new(),
+            stadium_class: OnceLock::new(),
+            retirement_class: OnceLock::new(),
+            retirement_place: Mutex::new(None),
+            selection_class: OnceLock::new(),
+            loan_class: OnceLock::new(),
+            own_memory: Mutex::new(None),
+            pools_found: Mutex::new(Vec::new()),
+            health: Mutex::new(None),
+            unknown_build_allowed: AtomicBool::new(false),
+            search_all: false,
+        }
+    }
+
     /// Identifies the build behind `process` and locates its entity arrays. Only reads memory.
     pub fn connect(process: Process, source: ArraySource) -> Result<Self, SessionError> {
         let game = GameInfo::inspect(&process)?;

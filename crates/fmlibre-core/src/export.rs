@@ -60,8 +60,64 @@ pub struct Exported {
     pub skipped: usize,
 }
 
+/// Why an export failed: reading the game's memory failed, or writing the file failed.
+#[derive(Debug)]
+pub enum ExportError {
+    Memory(fmlibre_mem::Error),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportError::Memory(err) => err.fmt(f),
+            ExportError::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ExportError::Memory(err) => Some(err),
+            ExportError::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<fmlibre_mem::Error> for ExportError {
+    fn from(err: fmlibre_mem::Error) -> Self {
+        ExportError::Memory(err)
+    }
+}
+
+impl From<io::Error> for ExportError {
+    fn from(err: io::Error) -> Self {
+        ExportError::Io(err)
+    }
+}
+
 /// The position ratings an export has, in the order of the pitch: each but the sweeper, which the game no longer plays.
 const RATINGS: [&str; 14] = ["gk", "dl", "dc", "dr", "wbl", "wbr", "dm", "ml", "mc", "mr", "aml", "amc", "amr", "st"];
+
+/// Reads each profile in `items`, counting written and changed-object skips while propagating memory-read errors.
+fn read_export_items<'a, S, D>(
+    items: &'a [&'a S],
+    exported: &'a mut Exported,
+    mut read: impl FnMut(&S) -> fmlibre_mem::Result<Option<D>> + 'a,
+) -> impl Iterator<Item = Result<D, ExportError>> + 'a {
+    items.iter().filter_map(move |item| match read(item) {
+        Ok(Some(details)) => {
+            exported.count += 1;
+            Some(Ok(details))
+        }
+        Ok(None) => {
+            exported.skipped += 1;
+            None
+        }
+        Err(err) => Some(Err(ExportError::Memory(err))),
+    })
+}
 
 impl Session {
     /// Writes `players`, in their order, to `out` as `format`. Each is read again, as his profile is; one whose object
@@ -72,19 +128,11 @@ impl Session {
         format: ExportFormat,
         header: &ExportHeader,
         out: &mut impl Write,
-    ) -> io::Result<Exported> {
+    ) -> Result<Exported, ExportError> {
         let mut exported = Exported::default();
-        let details =
-            players.iter().filter_map(|player| match read_player_details(&self.process, &self.layout, player) {
-                Ok(Some(details)) => {
-                    exported.count += 1;
-                    Some(details)
-                }
-                _ => {
-                    exported.skipped += 1;
-                    None
-                }
-            });
+        let details = read_export_items(players, &mut exported, |player| {
+            read_player_details(&self.process, &self.layout, player)
+        });
         match format {
             ExportFormat::Csv => write_csv(out, header, details, b',')?,
             ExportFormat::CsvSemicolon => write_csv(out, header, details, b';')?,
@@ -101,17 +149,10 @@ impl Session {
         format: ExportFormat,
         header: &ExportHeader,
         out: &mut impl Write,
-    ) -> io::Result<Exported> {
+    ) -> Result<Exported, ExportError> {
         let mut exported = Exported::default();
-        let details = staff.iter().filter_map(|member| match read_staff_details(&self.process, &self.layout, member) {
-            Ok(Some(details)) => {
-                exported.count += 1;
-                Some(details)
-            }
-            _ => {
-                exported.skipped += 1;
-                None
-            }
+        let details = read_export_items(staff, &mut exported, |member| {
+            read_staff_details(&self.process, &self.layout, member)
         });
         match format {
             ExportFormat::Csv => write_staff_csv(out, header, details, b',')?,
@@ -129,17 +170,10 @@ impl Session {
         format: ExportFormat,
         header: &ExportHeader,
         out: &mut impl Write,
-    ) -> io::Result<Exported> {
+    ) -> Result<Exported, ExportError> {
         let mut exported = Exported::default();
-        let details = clubs.iter().filter_map(|club| match read_club_details(&self.process, &self.layout, club) {
-            Ok(Some(details)) => {
-                exported.count += 1;
-                Some(details)
-            }
-            _ => {
-                exported.skipped += 1;
-                None
-            }
+        let details = read_export_items(clubs, &mut exported, |club| {
+            read_club_details(&self.process, &self.layout, club)
         });
         match format {
             ExportFormat::Csv => write_club_csv(out, header, details, b',')?,
@@ -147,6 +181,17 @@ impl Session {
             ExportFormat::Json => write_club_json(out, header, details)?,
         }
         Ok(exported)
+    }
+}
+
+/// Neutralizes spreadsheet formula injection on text cells while leaving non-formula text untouched.
+fn sanitize_csv_text(value: String) -> String {
+    if value.trim_start_matches(' ').starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || value.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r'])
+    {
+        format!("'{value}")
+    } else {
+        value
     }
 }
 
@@ -166,6 +211,11 @@ impl<T> Columns<T> {
     fn add(&mut self, name: impl Into<String>, cell: impl Fn(&T) -> String + 'static) {
         self.0.push((name.into(), Box::new(cell)));
     }
+
+    /// A text column whose cells are neutralized against spreadsheet formula injection.
+    fn add_text(&mut self, name: impl Into<String>, cell: impl Fn(&T) -> String + 'static) {
+        self.add(name, move |row| sanitize_csv_text(cell(row)));
+    }
 }
 
 impl Columns<PlayerDetails> {
@@ -173,19 +223,24 @@ impl Columns<PlayerDetails> {
     fn contract(&mut self, name: &str, cell: fn(&Contract) -> String) {
         self.add(name, move |d| d.contract.as_ref().map(cell).unwrap_or_default());
     }
+
+    /// A text column read from the contract, neutralized against spreadsheet formula injection.
+    fn contract_text(&mut self, name: &str, cell: fn(&Contract) -> String) {
+        self.add_text(name, move |d| d.contract.as_ref().map(cell).unwrap_or_default());
+    }
 }
 
 fn csv_columns(game_date: Option<FmDate>) -> Columns<PlayerDetails> {
     let mut columns = Columns::<PlayerDetails>::default();
     columns.add("game_date", move |_| game_date.map(iso).unwrap_or_default());
     columns.add("uid", |d| d.summary.uid.to_string());
-    columns.add("name", |d| d.summary.name.clone());
-    columns.add("full_name", |d| d.summary.full_name.clone().unwrap_or_default());
+    columns.add_text("name", |d| d.summary.name.clone());
+    columns.add_text("full_name", |d| d.summary.full_name.clone().unwrap_or_default());
     columns.add("date_of_birth", |d| d.summary.date_of_birth.map(iso).unwrap_or_default());
     columns.add("age", |d| text(d.summary.age));
-    columns.add("nationality", |d| d.summary.nation.clone().unwrap_or_default());
-    columns.add("club", |d| d.summary.club.clone().unwrap_or_default());
-    columns.add("positions", |d| positions(&d.summary).join(" "));
+    columns.add_text("nationality", |d| d.summary.nation.clone().unwrap_or_default());
+    columns.add_text("club", |d| d.summary.club.clone().unwrap_or_default());
+    columns.add_text("positions", |d| positions(&d.summary).join(" "));
     columns.add("current_ability", |d| d.summary.current_ability.to_string());
     columns.add("potential_ability", |d| d.summary.potential_ability.to_string());
     columns.add("height_cm", |d| d.height_cm.to_string());
@@ -210,19 +265,19 @@ fn csv_columns(game_date: Option<FmDate>) -> Columns<PlayerDetails> {
     columns.contract("contract_signed", |c| c.signed.map(iso).unwrap_or_default());
     columns.contract("contract_expires", |c| c.expires.map(iso).unwrap_or_default());
     columns.contract("contract_joined", |c| c.joined.map(iso).unwrap_or_default());
-    columns.contract("contract_type", |c| {
+    columns.contract_text("contract_type", |c| {
         c.contract_type
             .map(|code| contract_type_name(code).map_or_else(|| code.to_string(), str::to_owned))
             .unwrap_or_default()
     });
-    columns.contract("squad_status", |c| {
+    columns.contract_text("squad_status", |c| {
         squad_status_name(c.squad_status).map_or_else(|| c.squad_status.to_string(), str::to_owned)
     });
     columns.contract("squad_number", |c| text(c.squad_number));
     columns.contract("transfer_listed", |c| c.transfer_listed.to_string());
     columns.contract("loan_listed", |c| c.loan_listed.to_string());
     columns.contract("release_clause_gbp", |c| text(release_clause(c)));
-    columns.contract("clauses", clauses_text);
+    columns.contract_text("clauses", clauses_text);
     columns
 }
 
@@ -238,14 +293,14 @@ fn staff_columns(game_date: Option<FmDate>) -> Columns<StaffDetails> {
     let mut columns = Columns::<StaffDetails>::default();
     columns.add("game_date", move |_| game_date.map(iso).unwrap_or_default());
     columns.add("uid", |d| d.summary.uid.to_string());
-    columns.add("name", |d| d.summary.name.clone());
-    columns.add("full_name", |d| d.summary.full_name.clone().unwrap_or_default());
+    columns.add_text("name", |d| d.summary.name.clone());
+    columns.add_text("full_name", |d| d.summary.full_name.clone().unwrap_or_default());
     columns.add("date_of_birth", |d| d.summary.date_of_birth.map(iso).unwrap_or_default());
     columns.add("age", |d| text(d.summary.age));
-    columns.add("nationality", |d| d.summary.nation.clone().unwrap_or_default());
-    columns.add("club", |d| d.summary.club.clone().unwrap_or_default());
+    columns.add_text("nationality", |d| d.summary.nation.clone().unwrap_or_default());
+    columns.add_text("club", |d| d.summary.club.clone().unwrap_or_default());
     columns.add("job_code", |d| text(staff_job(d)));
-    columns.add("job", |d| staff_job(d).and_then(job_name).unwrap_or_default().to_owned());
+    columns.add_text("job", |d| staff_job(d).and_then(job_name).unwrap_or_default().to_owned());
     columns.add("human_manager", |d| d.summary.is_human.to_string());
     columns.add("current_ability", |d| d.summary.current_ability.to_string());
     columns.add("potential_ability", |d| d.summary.potential_ability.to_string());
@@ -280,8 +335,8 @@ fn club_columns(game_date: Option<FmDate>, decimal_mark: char) -> Columns<ClubDe
     let mut columns = Columns::<ClubDetails>::default();
     columns.add("game_date", move |_| game_date.map(iso).unwrap_or_default());
     columns.add("uid", |d| d.summary.uid.to_string());
-    columns.add("name", |d| d.summary.name.clone());
-    columns.add("short_name", |d| d.summary.short_name.clone().unwrap_or_default());
+    columns.add_text("name", |d| d.summary.name.clone());
+    columns.add_text("short_name", |d| d.summary.short_name.clone().unwrap_or_default());
     columns.add("women", |d| d.summary.women.to_string());
     columns.add("reputation", |d| text(d.summary.reputation));
     columns.add("founded", |d| text(d.summary.founded));
@@ -302,7 +357,7 @@ fn club_columns(game_date: Option<FmDate>, decimal_mark: char) -> Columns<ClubDe
     ] {
         columns.add(name, move |d| text(d.facilities.get(key)));
     }
-    columns.add("stadium", |d| d.stadium.as_ref().and_then(|s| s.name.clone()).unwrap_or_default());
+    columns.add_text("stadium", |d| d.stadium.as_ref().and_then(|s| s.name.clone()).unwrap_or_default());
     columns.add("stadium_capacity", |d| text(d.stadium.as_ref().map(|s| s.capacity)));
     columns.add("stadium_seating", |d| text(d.stadium.as_ref().map(|s| s.seating)));
     columns.add("stadium_capacity_used", |d| text(d.stadium.as_ref().map(|s| s.used)));
@@ -311,9 +366,12 @@ fn club_columns(game_date: Option<FmDate>, decimal_mark: char) -> Columns<ClubDe
     columns.add("transfer_budget_gbp", |d| text(d.finances.map(|f| f.transfer_budget)));
     columns.add("wage_spend_per_week_gbp", |d| text(d.finances.map(|f| f.wage_budget)));
     columns.add("wage_budget_per_week_gbp", |d| text(d.finances.map(|f| f.total_wage_budget)));
+    let decimal_mark = decimal_mark.to_string();
     columns.add("ticket_price_gbp", move |d| {
-        let price = d.finances.map(|f| format!("{:.2}", f.ticket_price));
-        price.map_or_else(String::new, |price| price.replace('.', &decimal_mark.to_string()))
+        d.finances.map_or_else(String::new, |f| {
+            let price = format!("{:.2}", pence(f.ticket_price));
+            if decimal_mark == "." { price } else { price.replace('.', &decimal_mark) }
+        })
     });
     columns
 }
@@ -322,9 +380,9 @@ fn club_columns(game_date: Option<FmDate>, decimal_mark: char) -> Columns<ClubDe
 fn write_csv(
     out: &mut impl Write,
     header: &ExportHeader,
-    players: impl Iterator<Item = PlayerDetails>,
+    players: impl Iterator<Item = Result<PlayerDetails, ExportError>>,
     separator: u8,
-) -> io::Result<()> {
+) -> Result<(), ExportError> {
     write_rows(out, &csv_columns(header.game_date), players, separator)
 }
 
@@ -332,9 +390,9 @@ fn write_csv(
 fn write_staff_csv(
     out: &mut impl Write,
     header: &ExportHeader,
-    staff: impl Iterator<Item = StaffDetails>,
+    staff: impl Iterator<Item = Result<StaffDetails, ExportError>>,
     separator: u8,
-) -> io::Result<()> {
+) -> Result<(), ExportError> {
     write_rows(out, &staff_columns(header.game_date), staff, separator)
 }
 
@@ -342,9 +400,9 @@ fn write_staff_csv(
 fn write_club_csv(
     out: &mut impl Write,
     header: &ExportHeader,
-    clubs: impl Iterator<Item = ClubDetails>,
+    clubs: impl Iterator<Item = Result<ClubDetails, ExportError>>,
     separator: u8,
-) -> io::Result<()> {
+) -> Result<(), ExportError> {
     let decimal_mark = if separator == b';' { ',' } else { '.' };
     write_rows(out, &club_columns(header.game_date, decimal_mark), clubs, separator)
 }
@@ -353,13 +411,14 @@ fn write_club_csv(
 fn write_rows<T>(
     out: &mut impl Write,
     columns: &Columns<T>,
-    rows: impl Iterator<Item = T>,
+    rows: impl Iterator<Item = Result<T, ExportError>>,
     separator: u8,
-) -> io::Result<()> {
+) -> Result<(), ExportError> {
     // The byte order mark tells Excel the file is UTF-8, so that the accents in names come through.
     out.write_all("\u{FEFF}".as_bytes())?;
     write_csv_row(out, columns.0.iter().map(|(name, _)| name.as_str()), separator)?;
     for row in rows {
+        let row = row?;
         let cells: Vec<String> = columns.0.iter().map(|(_, cell)| cell(&row)).collect();
         write_csv_row(out, cells.iter().map(String::as_str), separator)?;
     }
@@ -386,47 +445,59 @@ fn write_csv_row<'a>(out: &mut impl Write, cells: impl Iterator<Item = &'a str>,
 fn write_json(
     out: &mut impl Write,
     header: &ExportHeader,
-    players: impl Iterator<Item = PlayerDetails>,
-) -> io::Result<()> {
+    players: impl Iterator<Item = Result<PlayerDetails, ExportError>>,
+) -> Result<(), ExportError> {
     write_json_header(out, header)?;
     writeln!(out, "  \"attributeScale\": \"1-20\",")?;
     write!(out, "  \"players\": [")?;
-    for (i, details) in players.enumerate() {
-        out.write_all(if i == 0 { b"\n    " } else { b",\n    " })?;
-        serde_json::to_writer(&mut *out, &JsonPlayer::from(&details))?;
+    let mut first = true;
+    for details in players {
+        let details = details?;
+        out.write_all(if first { b"\n    " } else { b",\n    " })?;
+        first = false;
+        serde_json::to_writer(&mut *out, &JsonPlayer::from(&details)).map_err(io::Error::from)?;
     }
-    writeln!(out, "\n  ]\n}}")
+    writeln!(out, "\n  ]\n}}")?;
+    Ok(())
 }
 
 /// Writes the staff as JSON: where they come from, then the staff, one object to a line.
 fn write_staff_json(
     out: &mut impl Write,
     header: &ExportHeader,
-    staff: impl Iterator<Item = StaffDetails>,
-) -> io::Result<()> {
+    staff: impl Iterator<Item = Result<StaffDetails, ExportError>>,
+) -> Result<(), ExportError> {
     write_json_header(out, header)?;
     writeln!(out, "  \"attributeScale\": \"1-20\",")?;
     write!(out, "  \"staff\": [")?;
-    for (i, details) in staff.enumerate() {
-        out.write_all(if i == 0 { b"\n    " } else { b",\n    " })?;
-        serde_json::to_writer(&mut *out, &JsonStaff::from(&details))?;
+    let mut first = true;
+    for details in staff {
+        let details = details?;
+        out.write_all(if first { b"\n    " } else { b",\n    " })?;
+        first = false;
+        serde_json::to_writer(&mut *out, &JsonStaff::from(&details)).map_err(io::Error::from)?;
     }
-    writeln!(out, "\n  ]\n}}")
+    writeln!(out, "\n  ]\n}}")?;
+    Ok(())
 }
 
 /// Writes the clubs as JSON: where they come from, then the clubs, one object to a line.
 fn write_club_json(
     out: &mut impl Write,
     header: &ExportHeader,
-    clubs: impl Iterator<Item = ClubDetails>,
-) -> io::Result<()> {
+    clubs: impl Iterator<Item = Result<ClubDetails, ExportError>>,
+) -> Result<(), ExportError> {
     write_json_header(out, header)?;
     write!(out, "  \"clubs\": [")?;
-    for (i, details) in clubs.enumerate() {
-        out.write_all(if i == 0 { b"\n    " } else { b",\n    " })?;
-        serde_json::to_writer(&mut *out, &JsonClub::from(&details))?;
+    let mut first = true;
+    for details in clubs {
+        let details = details?;
+        out.write_all(if first { b"\n    " } else { b",\n    " })?;
+        first = false;
+        serde_json::to_writer(&mut *out, &JsonClub::from(&details)).map_err(io::Error::from)?;
     }
-    writeln!(out, "\n  ]\n}}")
+    writeln!(out, "\n  ]\n}}")?;
+    Ok(())
 }
 
 /// The start of a JSON export: where it comes from, and the currency of its money.
@@ -1080,7 +1151,7 @@ mod tests {
     #[test]
     fn csv_has_a_header_and_a_row_of_the_same_length() {
         let mut out = Vec::new();
-        write_csv(&mut out, &header(), std::iter::once(saka()), b',').unwrap();
+        write_csv(&mut out, &header(), std::iter::once(Ok(saka())), b',').unwrap();
         let text = String::from_utf8(out).unwrap();
         let text = text.strip_prefix('\u{FEFF}').expect("a byte order mark");
         let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
@@ -1162,7 +1233,7 @@ mod tests {
     #[test]
     fn json_reads_back_in_order() {
         let mut out = Vec::new();
-        write_json(&mut out, &header(), [saka(), saka()].into_iter()).unwrap();
+        write_json(&mut out, &header(), [saka(), saka()].into_iter().map(Ok)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["gameDate"], "2027-01-02");
@@ -1185,7 +1256,7 @@ mod tests {
     #[test]
     fn staff_csv_has_a_header_and_rows_of_the_same_length() {
         let mut out = Vec::new();
-        write_staff_csv(&mut out, &header(), [arteta(), out_of_work()].into_iter(), b',').unwrap();
+        write_staff_csv(&mut out, &header(), [arteta(), out_of_work()].into_iter().map(Ok), b',').unwrap();
         let text = String::from_utf8(out).unwrap();
         let text = text.strip_prefix('\u{FEFF}').expect("a byte order mark");
         let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
@@ -1219,7 +1290,7 @@ mod tests {
     #[test]
     fn staff_json_reads_back_in_order() {
         let mut out = Vec::new();
-        write_staff_json(&mut out, &header(), [arteta(), out_of_work()].into_iter()).unwrap();
+        write_staff_json(&mut out, &header(), [arteta(), out_of_work()].into_iter().map(Ok)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["gameDate"], "2027-01-02");
@@ -1247,7 +1318,7 @@ mod tests {
     #[test]
     fn club_csv_has_a_header_and_a_row_of_the_same_length() {
         let mut out = Vec::new();
-        write_club_csv(&mut out, &header(), [ajax(), amateurs()].into_iter(), b';').unwrap();
+        write_club_csv(&mut out, &header(), [ajax(), amateurs()].into_iter().map(Ok), b';').unwrap();
         let text = String::from_utf8(out).unwrap();
         let text = text.strip_prefix('\u{FEFF}').expect("a byte order mark");
         let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
@@ -1281,7 +1352,7 @@ mod tests {
     #[test]
     fn club_csv_quotes_a_name_with_a_comma() {
         let mut out = Vec::new();
-        write_club_csv(&mut out, &header(), std::iter::once(amateurs()), b',').unwrap();
+        write_club_csv(&mut out, &header(), std::iter::once(Ok(amateurs())), b',').unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(",\"Amateurs, Zaterdag\","));
     }
@@ -1289,7 +1360,7 @@ mod tests {
     #[test]
     fn club_csv_writes_the_ticket_price_to_the_penny_with_a_point_beside_commas() {
         let mut out = Vec::new();
-        write_club_csv(&mut out, &header(), std::iter::once(ajax()), b',').unwrap();
+        write_club_csv(&mut out, &header(), std::iter::once(Ok(ajax())), b',').unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.trim_end().ends_with(",31.46"));
     }
@@ -1297,7 +1368,7 @@ mod tests {
     #[test]
     fn club_json_reads_back_in_order() {
         let mut out = Vec::new();
-        write_club_json(&mut out, &header(), [ajax(), amateurs()].into_iter()).unwrap();
+        write_club_json(&mut out, &header(), [ajax(), amateurs()].into_iter().map(Ok)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["gameDate"], "2027-01-02");
@@ -1326,5 +1397,154 @@ mod tests {
         assert!(line.find("\"hardcore\"").unwrap() < line.find("\"casual\"").unwrap());
         let facilities = line.find("\"facilities\"").unwrap();
         assert!(line[facilities..].find("\"training\"").unwrap() < line[facilities..].find("\"corporate\"").unwrap());
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_injection_and_preserves_negative_numbers() {
+        for (raw, expected) in [
+            ("=SUM(A1)", "'=SUM(A1)"),
+            ("+1+1", "'+1+1"),
+            ("-1+1", "'-1+1"),
+            ("@SUM(1)", "'@SUM(1)"),
+            ("\tcmd", "'\tcmd"),
+            ("\rcmd", "'\rcmd"),
+            ("  =CMD()", "'  =CMD()"),
+            (" \t+1", "' \t+1"),
+            ("\n=1+1", "'\n=1+1"),
+            ("Bukayo Saka", "Bukayo Saka"),
+            ("", ""),
+        ] {
+            assert_eq!(sanitize_csv_text(raw.to_owned()), expected, "raw: {raw:?}");
+        }
+
+        let mut player = saka();
+        player.summary.name = "=HYPERLINK(\"http://evil\")".to_owned();
+        player.summary.full_name = Some("  +CMD()".to_owned());
+        player.summary.nation = Some("-Nation".to_owned());
+        player.summary.club = Some("@EvilFC".to_owned());
+        player.summary.potential_ability = -9;
+        player.asking_price = Some(-100);
+        player.contract.as_mut().unwrap().wage = -500;
+
+        let mut out = Vec::new();
+        write_csv(&mut out, &header(), std::iter::once(Ok(player)), b';').unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let text = text.strip_prefix('\u{FEFF}').unwrap();
+        let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+        let hdr: Vec<&str> = lines[0].split(';').collect();
+        let row: Vec<&str> = lines[1].split(';').collect();
+        let cell = |name: &str| row[hdr.iter().position(|&c| c == name).unwrap()];
+        assert_eq!(cell("name"), "\"'=HYPERLINK(\"\"http://evil\"\")\"");
+        assert_eq!(cell("full_name"), "'  +CMD()");
+        assert_eq!(cell("nationality"), "'-Nation");
+        assert_eq!(cell("club"), "'@EvilFC");
+        assert_eq!(cell("potential_ability"), "-9");
+        assert_eq!(cell("asking_price_gbp"), "-100");
+        assert_eq!(cell("wage_per_week_gbp"), "-500");
+
+        let mut staff = arteta();
+        staff.summary.name = "\t=1+1".to_owned();
+        staff.summary.club = Some(" -Club".to_owned());
+        staff.summary.potential_ability = -8;
+        let mut out = Vec::new();
+        write_staff_csv(&mut out, &header(), std::iter::once(Ok(staff)), b',').unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let text = text.strip_prefix('\u{FEFF}').unwrap();
+        let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+        let hdr: Vec<&str> = lines[0].split(',').collect();
+        let row: Vec<&str> = lines[1].split(',').collect();
+        let cell = |name: &str| row[hdr.iter().position(|&c| c == name).unwrap()];
+        assert_eq!(cell("name"), "'\t=1+1");
+        assert_eq!(cell("club"), "' -Club");
+        assert_eq!(cell("potential_ability"), "-8");
+
+        let mut club = ajax();
+        club.summary.name = "=EVIL".to_owned();
+        club.summary.short_name = Some("+EV".to_owned());
+        club.stadium.as_mut().unwrap().name = Some("@Arena".to_owned());
+        club.finances = Some(Finances {
+            balance: -12_500_000,
+            transfer_budget: -500_000,
+            wage_budget: -10_000,
+            total_wage_budget: -5_000,
+            ticket_price: 31.455,
+        });
+        let mut out = Vec::new();
+        write_club_csv(&mut out, &header(), std::iter::once(Ok(club)), b',').unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let text = text.strip_prefix('\u{FEFF}').unwrap();
+        let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+        let hdr: Vec<&str> = lines[0].split(',').collect();
+        let row: Vec<&str> = lines[1].split(',').collect();
+        let cell = |name: &str| row[hdr.iter().position(|&c| c == name).unwrap()];
+        assert_eq!(cell("name"), "'=EVIL");
+        assert_eq!(cell("short_name"), "'+EV");
+        assert_eq!(cell("stadium"), "'@Arena");
+        assert_eq!(cell("balance_gbp"), "-12500000");
+        assert_eq!(cell("transfer_budget_gbp"), "-500000");
+        assert_eq!(cell("wage_spend_per_week_gbp"), "-10000");
+        assert_eq!(cell("wage_budget_per_week_gbp"), "-5000");
+        assert_eq!(cell("ticket_price_gbp"), "31.46");
+    }
+
+    #[test]
+    fn club_csv_and_json_align_ticket_price_rounding() {
+        let mut club = ajax();
+        club.finances.as_mut().unwrap().ticket_price = 31.455;
+        let mut csv_out = Vec::new();
+        write_club_csv(&mut csv_out, &header(), std::iter::once(Ok(club.clone())), b',').unwrap();
+        let csv_text = String::from_utf8(csv_out).unwrap();
+
+        let mut json_out = Vec::new();
+        write_club_json(&mut json_out, &header(), std::iter::once(Ok(club))).unwrap();
+        let json_val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        let json_price = json_val["clubs"][0]["finances"]["ticketPrice"].as_f64().unwrap();
+        let expected = format!("{json_price:.2}");
+        assert!(csv_text.trim_end().ends_with(&format!(",{expected}")));
+    }
+
+    #[test]
+    fn export_aborts_on_memory_error_and_skips_changed_objects() {
+        let process = fmlibre_mem::Process::open_read(std::process::id()).unwrap();
+        let layout = crate::layout_for(27).unwrap();
+        let session = Session::for_test(process, layout);
+
+        // An unmapped address causes read_*_details to return Err, which must abort the export.
+        let mut player = saka().summary;
+        player.address = 0x10;
+        let mut out = Vec::new();
+        let err = session.export_players(&[&player], ExportFormat::Csv, &header(), &mut out).unwrap_err();
+        assert!(matches!(err, ExportError::Memory(_)));
+
+        let mut staff = arteta().summary;
+        staff.address = 0x10;
+        let mut out = Vec::new();
+        let err = session.export_staff(&[&staff], ExportFormat::Json, &header(), &mut out).unwrap_err();
+        assert!(matches!(err, ExportError::Memory(_)));
+
+        let mut club = ajax().summary;
+        club.address = 0x10;
+        let mut out = Vec::new();
+        let err = session.export_clubs(&[&club], ExportFormat::CsvSemicolon, &header(), &mut out).unwrap_err();
+        assert!(matches!(err, ExportError::Memory(_)));
+
+        // A valid readable buffer whose UID does not match yields Ok(None), which is counted as skipped.
+        let buf = vec![0u8; 0x2000];
+        let buf_addr = buf.as_ptr() as u64;
+        player.address = buf_addr;
+        let mut out = Vec::new();
+        let exported = session.export_players(&[&player], ExportFormat::Csv, &header(), &mut out).unwrap();
+        assert_eq!(exported, Exported { count: 0, skipped: 1 });
+
+        staff.address = buf_addr;
+        let mut out = Vec::new();
+        let exported = session.export_staff(&[&staff], ExportFormat::Csv, &header(), &mut out).unwrap();
+        assert_eq!(exported, Exported { count: 0, skipped: 1 });
+
+        club.address = buf_addr;
+        let mut out = Vec::new();
+        let exported = session.export_clubs(&[&club], ExportFormat::Csv, &header(), &mut out).unwrap();
+        assert_eq!(exported, Exported { count: 0, skipped: 1 });
+        drop(buf);
     }
 }

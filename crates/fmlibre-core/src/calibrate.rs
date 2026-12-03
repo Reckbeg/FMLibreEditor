@@ -45,7 +45,7 @@ impl ArrayRef {
 }
 
 /// The entity arrays of a running game.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityArrays {
     pub players: Option<ArrayRef>,

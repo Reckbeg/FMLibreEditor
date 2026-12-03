@@ -13,12 +13,12 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fmlibre_core::{
     ATTRIBUTE_GROUPS, ArrayCandidate, ArrayRvas, ArraySource, AttributeBound, BuildProfile, Buyer, CaptainRole,
-    ClubIndex, Entity, ExportFormat, ExportHeader, Exported, Field, FmDate, Found, GAME_EXE, GAME_PLUGIN, GameInfo,
-    GraphicsIndex, Kind, Loan, MANAGER, MoveTerms, PERSONALITY, POSITIONS, Picture, PlayerFilter, PlayerIndex,
-    PlayerOrder, PlayerSort, PrizeAmount, PrizeMoney, PrizeStage, ProfileNotes, Purpose, STAFF_ATTRIBUTE_GROUPS,
-    SUPPORTER_MIX, SUPPORTER_TRAITS, Scale, ScanOptions, ScoutOrder, ScoutRequest, Session, SessionError, StaffIndex,
-    Target, Tie, TieTarget, date_line, diagnostics_report, find_game, job_name, nations, profile_text, retirement_line,
-    scan_object_arrays, sort_players,
+    ClubIndex, Entity, ExportError, ExportFormat, ExportHeader, Exported, Field, FmDate, Found, GAME_EXE, GAME_PLUGIN,
+    GameInfo, GraphicsIndex, Kind, Loan, MANAGER, MoveTerms, PERSONALITY, POSITIONS, Picture, PlayerFilter,
+    PlayerIndex, PlayerOrder, PlayerSort, PrizeAmount, PrizeMoney, PrizeStage, ProfileNotes, Purpose,
+    STAFF_ATTRIBUTE_GROUPS, SUPPORTER_MIX, SUPPORTER_TRAITS, Scale, ScanOptions, ScoutOrder, ScoutRequest, Session,
+    SessionError, StaffIndex, Target, Tie, TieTarget, date_line, diagnostics_report, find_game, job_name, nations,
+    profile_text, retirement_line, scan_object_arrays, sort_players,
 };
 #[cfg(target_os = "macos")]
 use fmlibre_mem::MachImage;
@@ -3216,7 +3216,7 @@ fn export_to(
     session: &Session,
     path: &Path,
     what: &str,
-    write: impl FnOnce(&ExportHeader, &mut std::io::BufWriter<std::fs::File>) -> std::io::Result<Exported>,
+    write: impl FnOnce(&ExportHeader, &mut std::io::BufWriter<std::fs::File>) -> Result<Exported, ExportError>,
 ) -> Result<()> {
     let header = ExportHeader {
         writer: format!("fmlibre-probe {}", env!("CARGO_PKG_VERSION")),
@@ -3226,8 +3226,18 @@ fn export_to(
     let started = Instant::now();
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut out = std::io::BufWriter::new(file);
-    let exported = write(&header, &mut out)?;
-    std::io::Write::flush(&mut out)?;
+    let result = write(&header, &mut out).and_then(|exported| {
+        std::io::Write::flush(&mut out)?;
+        Ok(exported)
+    });
+    let exported = match result {
+        Ok(exported) => exported,
+        Err(err) => {
+            drop(out);
+            let _ = std::fs::remove_file(path);
+            return Err(err.into());
+        }
+    };
     println!(
         "Exported {} {what} to {} in {:.1} s{}.",
         exported.count,

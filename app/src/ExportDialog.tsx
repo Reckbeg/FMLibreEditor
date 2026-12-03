@@ -173,7 +173,9 @@ function ExportDialog({ scope, onClose }: { scope: ExportScope; onClose: () => v
     try {
       await call(command, { path: report.path });
     } catch (e) {
-      setError(describeError(e));
+      if (alive.current) {
+        setError(describeError(e));
+      }
     }
   };
 

@@ -7,13 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fmlibre_core::{
     ArraySource, Buyer, COHESION_RANGE, CaptainRole, CaptainSet, Change, Clause, ClauseSet, ClubDetails, ClubFilter,
-    ClubIndex, ClubMove, ClubSummary, Coded, CohesionSet, EditError, Entity, EntityArrays, ExportFormat, ExportHeader,
-    Exported, FeePlan, Field, FmDate, GAME_EXE, GAME_PLUGIN, GameInfo, GraphicsCounts, GraphicsIndex, HOMEGROWN_RULES,
-    Healed, Health, Kind, LOAN_EXPIRES, LOAN_OPTION_FEE, Lifted, Listed, Loan, MoveError, MovePlan, MoveTerms, Nation,
-    NewContract, NewStaffContract, Operation, Paid, Picture, Planned, PlayerDetails, PlayerFilter, PlayerIndex,
-    PlayerOrder, PlayerSummary, ROLES, RelationSet, RetirementSet, Role, SCOUT_POSITIONS, ScoutError, ScoutPosition,
-    ScoutRequest, Scouted, SearchIndex, Session, SessionError, Skipped, SquadReport, StadiumName, StadiumRename,
-    StaffChange, StaffDetails, StaffFilter, StaffIndex, StaffOrder, StaffPlan, Target, Tie, TieTarget,
+    ClubIndex, ClubMove, ClubSummary, Coded, CohesionSet, EditError, Entity, EntityArrays, ExportError, ExportFormat,
+    ExportHeader, Exported, FeePlan, Field, FmDate, GAME_EXE, GAME_PLUGIN, GameInfo, GraphicsCounts, GraphicsIndex,
+    HOMEGROWN_RULES, Healed, Health, Kind, LOAN_EXPIRES, LOAN_OPTION_FEE, Lifted, Listed, Loan, MoveError, MovePlan,
+    MoveTerms, Nation, NewContract, NewStaffContract, Operation, Paid, Picture, Planned, PlayerDetails, PlayerFilter,
+    PlayerIndex, PlayerOrder, PlayerSummary, ROLES, RelationSet, RetirementSet, Role, SCOUT_POSITIONS, ScoutError,
+    ScoutPosition, ScoutRequest, Scouted, SearchIndex, Session, SessionError, Skipped, SquadReport, StadiumName,
+    StadiumRename, StaffChange, StaffDetails, StaffFilter, StaffIndex, StaffOrder, StaffPlan, Target, Tie, TieTarget,
     diagnostics_report, find_game, nations, sort_players, sort_staff,
 };
 use fmlibre_mem::{Process, find_processes, is_current_process_elevated, list_modules};
@@ -2408,7 +2408,7 @@ async fn export_list(
     app: tauri::AppHandle,
     what: &'static str,
     format: ExportFormat,
-    write: impl FnOnce(&Connection, &ExportHeader, &mut std::io::BufWriter<std::fs::File>) -> std::io::Result<Exported>
+    write: impl FnOnce(&Connection, &ExportHeader, &mut std::io::BufWriter<std::fs::File>) -> Result<Exported, ExportError>
     + Send
     + 'static,
 ) -> Result<ExportReport, Failure> {
@@ -2436,8 +2436,21 @@ async fn export_list(
         std::fs::create_dir_all(&folder).map_err(failed)?;
         let (path, file) = new_export_file(&folder, what, header.game_date, format.extension()).map_err(failed)?;
         let mut out = std::io::BufWriter::new(file);
-        let exported = write(connection, &header, &mut out).map_err(failed)?;
-        std::io::Write::flush(&mut out).map_err(failed)?;
+        let result = write(connection, &header, &mut out).and_then(|exported| {
+            std::io::Write::flush(&mut out)?;
+            Ok(exported)
+        });
+        let exported = match result {
+            Ok(exported) => exported,
+            Err(err) => {
+                drop(out);
+                let _ = std::fs::remove_file(&path);
+                return Err(match err {
+                    ExportError::Memory(err) => Failure::from(err),
+                    ExportError::Io(err) => failed(err),
+                });
+            }
+        };
         let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         Ok(ExportReport { path, file, folder, count: exported.count, skipped: exported.skipped })
     })

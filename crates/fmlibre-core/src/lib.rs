@@ -62,7 +62,7 @@ pub use details::{
 };
 pub use diagnostics::{date_line, diagnostics_report, retirement_line};
 pub use edit::{Change, EditError, Entity, Field, Kind, LOAN_EXPIRES, LOAN_OPTION_FEE, Scale, Target, fields};
-pub use export::{ExportFormat, ExportHeader, Exported};
+pub use export::{ExportError, ExportFormat, ExportHeader, Exported};
 pub use filter::{
     AttributeBound, ClubFilter, PlayerFilter, PlayerOrder, PlayerSort, StaffFilter, StaffOrder, StaffSort,
     sort_players, sort_staff,
